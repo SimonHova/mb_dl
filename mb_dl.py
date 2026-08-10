@@ -739,9 +739,11 @@ def main():
         help="Trigger yt-dlp to download all matched YouTube Music tracks",
     )
     parser.add_argument(
-        "-e", "--export-issues",
-        action="store_true",
-        help="Export unresolved tracks/issues to a formatted text file (edit_list_<id>.txt)",
+        "-n", "--no-export",
+        action="store_false",
+        dest="export_issues",
+        default=True,
+        help="Disable automatic export of unresolved tracks/issues to text file",
     )
     parser.add_argument(
         "-r", "--refresh",
@@ -794,7 +796,6 @@ def main():
             ytdlp_bin,
             force_download=args.force,
         )
-
 
 if __name__ == "__main__":
     main()
