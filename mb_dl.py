@@ -343,161 +343,188 @@ def fetch_musicbrainz_release_tracks(release_mbid: str) -> dict:
         "tracks": tracks,
     }
 
-def check_isrc_on_musicbrainz(
-    isrc: str,
+def evaluate_mb_recording(
+    mbid: str,
     title: str,
     num: int,
     fallback_artist: str,
-    spotify_duration_sec: int = 0,
+    target_duration_sec: int = 0,
+    isrc: str | None = None,
 ) -> tuple[dict | None, dict | None]:
-    """Queries MusicBrainz for an ISRC, extracting track-level artist credits and verifying length."""
-    print(f"[{num:02d}] Querying MB for ISRC: {isrc} ({title})...")
+    """
+    Evaluates a specific MusicBrainz Recording MBID as the Source of Truth.
+    Checks duration tolerance, extracts artist credits, and looks for valid YouTube Music links.
+    """
     try:
-        time.sleep(1.0)  # Rate Limit
-        isrc_res = musicbrainzngs.get_recordings_by_isrc(isrc)
-        recording_list = isrc_res.get("isrc", {}).get("recording-list", [])
+        time.sleep(1.0)  # MB Rate limit requirement
+        rec_detail = musicbrainzngs.get_recording_by_id(mbid, includes=["url-rels", "artist-credits"])
+        rec_data = rec_detail.get("recording", {})
 
-        if not recording_list:
-            return None, {
-                "track_number": num,
-                "title": title,
-                "isrc": isrc,
-                "duration_sec": spotify_duration_sec,
-                "reason": "ISRC not found on MusicBrainz",
-                "mb_url": f"https://musicbrainz.org/isrc/{isrc}",
-                "yt_urls": [],
-            }
-
-        primary_mbid = recording_list[0]["id"]
-        primary_mb_url = f"https://musicbrainz.org/recording/{primary_mbid}"
-
-        # Duration Guard: 5 seconds tolerance
+        # 1. Duration Check (5s tolerance)
         TOLERANCE_SEC = 5
-        valid_recordings = []
+        mb_ms = int(rec_data.get("length", 0)) if rec_data.get("length") else 0
+        mb_sec = mb_ms // 1000
 
-        for rec in recording_list:
-            mb_ms = int(rec.get("length", 0)) if rec.get("length") else 0
-            mb_sec = mb_ms // 1000
-
-            if spotify_duration_sec > 0 and mb_sec > 0:
-                diff = abs(spotify_duration_sec - mb_sec)
-                if diff > TOLERANCE_SEC:
-                    print(
-                        f"   ⚠️ Duration mismatch on MBID {rec['id'][:8]}: "
-                        f"Spotify ({spotify_duration_sec}s) vs MB ({mb_sec}s) - Skipping"
-                    )
-                    continue
-
-            valid_recordings.append(rec)
-
-        if not valid_recordings:
-            print("   ❌ Duration check failed for all matching MB recordings.")
-            return None, {
-                "track_number": num,
-                "title": title,
-                "isrc": isrc,
-                "duration_sec": spotify_duration_sec,
-                "mbid": primary_mbid,
-                "mb_url": primary_mb_url,
-                "reason": f"Track duration mismatch against Spotify ({spotify_duration_sec}s)",
-                "yt_urls": [],
-            }
-
-        # Evaluate valid recordings individually
-        for rec in valid_recordings:
-            time.sleep(1.0)  # Rate Limit
-            rec_id = rec["id"]
-            rec_detail = musicbrainzngs.get_recording_by_id(rec_id, includes=["url-rels", "artist-credits"])
-            rec_data = rec_detail.get("recording", {})
-            relations = rec_data.get("url-relation-list", [])
-
-            # Pull actual Song Artist Credit from MB
-            song_artist = rec_data.get("artist-credit-phrase") or fallback_artist
-
-            ytm_strict_urls = []
-            std_yt_urls = []
-
-            for rel in relations:
-                # SKIP ENDED RELATIONS
-                is_ended = rel.get("ended")
-                if is_ended == "true" or is_ended is True:
-                    continue
-
-                target_url = rel.get("target", "").strip()
-
-                # ONLY literal music.youtube.com URLs are valid YTM links
-                if "music.youtube.com" in target_url:
-                    ytm_strict_urls.append(target_url)
-
-                # Standard youtube links for error reporting
-                elif "youtube.com" in target_url or "youtu.be" in target_url:
-                    std_yt_urls.append(target_url)
-
-            unique_ytm = list(dict.fromkeys(ytm_strict_urls))
-            unique_std = list(dict.fromkeys(std_yt_urls))
-
-            # Case A: Found EXACTLY 1 active music.youtube.com link
-            if len(unique_ytm) == 1:
-                print(f"   ✅ Single YTM Link Found on MBID {rec_id[:8]}: {unique_ytm[0]}")
-                return {
-                    "track_number": num,
-                    "title": title,
-                    "artist": song_artist,  # Track-level artist!
-                    "isrc": isrc,
-                    "mbid": rec_id,
-                    "yt_url": unique_ytm[0],
-                    "duration_sec": spotify_duration_sec,
-                }, None
-
-            # Case B: Multiple active music.youtube.com links
-            elif len(unique_ytm) > 1:
-                print(f"   ⚠️ Multiple YTM links on single recording MBID {rec_id[:8]}")
+        if target_duration_sec > 0 and mb_sec > 0:
+            if abs(target_duration_sec - mb_sec) > TOLERANCE_SEC:
+                print(f"   ⚠️ Duration mismatch on MBID {mbid[:8]}: Target ({target_duration_sec}s) vs MB ({mb_sec}s)")
                 return None, {
                     "track_number": num,
                     "title": title,
-                    "isrc": isrc,
-                    "duration_sec": spotify_duration_sec,
-                    "mbid": rec_id,
-                    "mb_url": f"https://musicbrainz.org/recording/{rec_id}",
-                    "reason": f"Multiple competing YTM links on recording ({len(unique_ytm)})",
-                    "yt_urls": unique_ytm,
+                    "isrc": isrc or "N/A",
+                    "mbid": mbid,
+                    "mb_url": f"https://musicbrainz.org/recording/{mbid}",
+                    "reason": f"Track duration mismatch ({target_duration_sec}s vs MB {mb_sec}s)",
+                    "yt_urls": [],
                 }
 
-        # Case C: No active YTM link found across any duration-matched recording
-        valid_mbid = valid_recordings[0]["id"]
-        valid_mb_url = f"https://musicbrainz.org/recording/{valid_mbid}"
+        # 2. Extract Artist Credit
+        song_artist = rec_data.get("artist-credit-phrase") or fallback_artist
 
-        if unique_std:
-            reason = f"No YTM links found (Only standard YouTube links exist: {len(unique_std)})"
-            urls_to_report = unique_std
-        else:
-            reason = "No YouTube links linked on MB"
-            urls_to_report = []
+        # 3. Check YouTube Relations
+        relations = rec_data.get("url-relation-list", [])
+        ytm_strict_urls = []
+        std_yt_urls = []
 
+        for rel in relations:
+            if rel.get("ended") in ["true", True]:
+                continue
+
+            target_url = rel.get("target", "").strip()
+            if "music.youtube.com" in target_url:
+                ytm_strict_urls.append(target_url)
+            elif "youtube.com" in target_url or "youtu.be" in target_url:
+                std_yt_urls.append(target_url)
+
+        unique_ytm = list(dict.fromkeys(ytm_strict_urls))
+        unique_std = list(dict.fromkeys(std_yt_urls))
+
+        # Case A: Exactly 1 active music.youtube.com link
+        if len(unique_ytm) == 1:
+            print(f"   ✅ Single YTM Link Found on MBID {mbid[:8]}: {unique_ytm[0]}")
+            return {
+                "track_number": num,
+                "title": title,
+                "artist": song_artist,
+                "isrc": isrc or "N/A",
+                "mbid": mbid,
+                "yt_url": unique_ytm[0],
+                "duration_sec": target_duration_sec or mb_sec,
+            }, None
+
+        # Case B: Multiple active YTM links
+        if len(unique_ytm) > 1:
+            print(f"   ⚠️ Multiple YTM links on MBID {mbid[:8]}")
+            return None, {
+                "track_number": num,
+                "title": title,
+                "isrc": isrc or "N/A",
+                "mbid": mbid,
+                "mb_url": f"https://musicbrainz.org/recording/{mbid}",
+                "reason": f"Multiple competing YTM links on recording ({len(unique_ytm)})",
+                "yt_urls": unique_ytm,
+            }
+
+        # Case C: No YTM links linked on MB
+        reason = f"No YTM links found (Standard YT links exist: {len(unique_std)})" if unique_std else "No YouTube links linked on MB"
         print(f"   ⚠️ {reason}")
         return None, {
             "track_number": num,
             "title": title,
-            "isrc": isrc,
-            "duration_sec": spotify_duration_sec,
-            "mbid": valid_mbid,
-            "mb_url": valid_mb_url,
+            "isrc": isrc or "N/A",
+            "mbid": mbid,
+            "mb_url": f"https://musicbrainz.org/recording/{mbid}",
             "reason": reason,
-            "yt_urls": urls_to_report,
+            "yt_urls": unique_std,
         }
 
     except musicbrainzngs.ResponseError as e:
-        print(f"   ❌ MB Response Error: {e}")
+        print(f"   ❌ MB Response Error for MBID {mbid[:8]}: {e}")
         return None, {
             "track_number": num,
             "title": title,
-            "isrc": isrc,
-            "duration_sec": spotify_duration_sec,
-            "reason": "ISRC error on MB",
-            "mb_url": f"https://musicbrainz.org/isrc/{isrc}",
+            "isrc": isrc or "N/A",
+            "mbid": mbid,
+            "mb_url": f"https://musicbrainz.org/recording/{mbid}",
+            "reason": "MB API error",
             "yt_urls": [],
         }
 
+
+def resolve_track(
+    title: str,
+    num: int,
+    fallback_artist: str,
+    duration_sec: int = 0,
+    mbid: str | None = None,
+    isrc: str | None = None,
+) -> tuple[dict | None, dict | None]:
+    """
+    Main resolution orchestrator.
+    If MBID is provided, evaluates directly.
+    If only ISRC is provided, looks up matching MBIDs on MB first.
+    """
+    # PATH A: Direct MBID provided (e.g. from MusicBrainz Release)
+    if mbid:
+        print(f"[{num:02d}] Evaluating MBID: {mbid[:8]}... ({title})")
+        return evaluate_mb_recording(mbid, title, num, fallback_artist, duration_sec, isrc=isrc)
+
+    # PATH B: Only ISRC provided (e.g. from Spotify) -> Find MBIDs via ISRC
+    if isrc and not isrc.startswith("MBID:"):
+        print(f"[{num:02d}] Resolving ISRC {isrc} to MBID... ({title})")
+        try:
+            time.sleep(1.0)
+            isrc_res = musicbrainzngs.get_recordings_by_isrc(isrc)
+            recording_list = isrc_res.get("isrc", {}).get("recording-list", [])
+
+            if not recording_list:
+                return None, {
+                    "track_number": num,
+                    "title": title,
+                    "isrc": isrc,
+                    "mb_url": f"https://musicbrainz.org/isrc/{isrc}",
+                    "reason": "ISRC not found on MusicBrainz",
+                    "yt_urls": [],
+                }
+
+            # Try candidate MBIDs matching this ISRC
+            for rec in recording_list:
+                candidate_mbid = rec["id"]
+                dl_item, issue_item = evaluate_mb_recording(
+                    candidate_mbid, title, num, fallback_artist, duration_sec, isrc=isrc
+                )
+                if dl_item:
+                    return dl_item, None  # Resolved!
+
+            # If none matched valid criteria, report using the primary MBID
+            primary_mbid = recording_list[0]["id"]
+            return None, {
+                "track_number": num,
+                "title": title,
+                "isrc": isrc,
+                "mbid": primary_mbid,
+                "mb_url": f"https://musicbrainz.org/recording/{primary_mbid}",
+                "reason": "No valid YTM match among recordings for this ISRC",
+                "yt_urls": [],
+            }
+
+        except musicbrainzngs.ResponseError as e:
+            return None, {
+                "track_number": num,
+                "title": title,
+                "isrc": isrc,
+                "reason": f"ISRC lookup error: {e}",
+                "mb_url": f"https://musicbrainz.org/isrc/{isrc}",
+                "yt_urls": [],
+            }
+
+    return None, {
+        "track_number": num,
+        "title": title,
+        "reason": "Missing both MBID and valid ISRC",
+        "mb_url": "N/A",
+        "yt_urls": [],
+    }
 
 def process_album(release_id: str, source_type: str = "spotify", refresh: bool = False, recheck_unresolved: bool = True) -> dict:
     registry = load_isrc_registry()
@@ -507,11 +534,7 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
         return cached_data
 
     if not cached_data or refresh:
-        if source_type == "mb_release":
-            album_data = fetch_musicbrainz_release_tracks(release_id)
-        else:
-            album_data = fetch_isrchunt_tracks(release_id)
-
+        album_data = fetch_musicbrainz_release_tracks(release_id) if source_type == "mb_release" else fetch_isrchunt_tracks(release_id)
         tracks = album_data.get("tracks", [])
         album_name = album_data["album"]
         album_artist_name = album_data["artist"]
@@ -524,89 +547,56 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
         downloadable = cached_data.get("downloadable_tracks", [])
         unresolved = cached_data.get("issue_tracks", [])
 
-    # Re-check unresolved tracks against global registry or MB
-    if cached_data and recheck_unresolved and unresolved and not refresh:
-        print(f"🔄 Re-checking {len(unresolved)} unresolved tracks on MusicBrainz...")
-        updated_unresolved = []
-
-        for item in unresolved:
-            isrc = item["isrc"]
-
-            if isrc in registry and registry[isrc].get("status") == "resolved":
-                print(f"[{item['track_number']:02d}] ⚡ Loaded ISRC {isrc} from Global Registry!")
-                reg_item = dict(registry[isrc]["data"])
-                reg_item["track_number"] = item["track_number"]
-                reg_item["album"] = album_name
-                downloadable.append(reg_item)
-                continue
-
-            dl_item, issue_item = check_isrc_on_musicbrainz(
-                isrc,
-                item["title"],
-                item["track_number"],
-                fallback_artist=album_artist_name,
-                spotify_duration_sec=item.get("duration_sec", 0),
-            )
-            if dl_item:
-                dl_item["album"] = album_name
-                downloadable.append(dl_item)
-
-                reg_data = dict(dl_item)
-                reg_data.pop("album", None)
-                registry[isrc] = {"status": "resolved", "data": reg_data}
-
-            if issue_item:
-                updated_unresolved.append(issue_item)
-                registry[isrc] = {"status": "unresolved", "data": issue_item}
-
-        downloadable.sort(key=lambda x: x["track_number"])
-        updated_unresolved.sort(key=lambda x: x["track_number"])
-
-        result = {
-            "release_id": release_id,  # <-- FIX: Changed from spotify_id
-            "album": album_name,
-            "artist": album_artist_name,
-            "downloadable_tracks": downloadable,
-            "issue_tracks": updated_unresolved,
-        }
-        save_isrc_registry(registry)
-        save_cached_album(release_id, result)
-        return result
-
-    # Full fresh fetch
+    # Main Processing Loop
     print(f"\nProcessing {len(tracks)} tracks for '{album_name}' by '{album_artist_name}'...\n" + "=" * 70)
 
     for track in tracks:
-        isrc = track["isrc"]
         num = track["track_number"]
         title = track["title"]
         dur = track["duration_sec"]
+        isrc = track.get("isrc")
+        mbid = track.get("mbid")
 
-        if not refresh and isrc in registry and registry[isrc].get("status") == "resolved":
-            print(f"[{num:02d}] ⚡ Found ISRC {isrc} in Global Registry ({title})")
-            reg_item = dict(registry[isrc]["data"])
+        # Determine Registry Indexing Key (Prefer MBID > ISRC)
+        reg_key = mbid or isrc
+
+        # Check Global Registry Cache
+        if not refresh and reg_key and reg_key in registry and registry[reg_key].get("status") == "resolved":
+            print(f"[{num:02d}] ⚡ Found Key {reg_key[:8]} in Global Registry ({title})")
+            reg_item = dict(registry[reg_key]["data"])
             reg_item["track_number"] = num
             reg_item["album"] = album_name
             downloadable.append(reg_item)
             continue
 
-        dl_item, issue_item = check_isrc_on_musicbrainz(
-            isrc, title, num, fallback_artist=album_artist_name, spotify_duration_sec=dur
+        # Perform Resolution
+        dl_item, issue_item = resolve_track(
+            title=title,
+            num=num,
+            fallback_artist=album_artist_name,
+            duration_sec=dur,
+            mbid=mbid,
+            isrc=isrc,
         )
+
         if dl_item:
             dl_item["album"] = album_name
             downloadable.append(dl_item)
-
+            
+            # Key DB registry by canonical MBID
+            resolved_mbid = dl_item.get("mbid") or reg_key
             reg_data = dict(dl_item)
             reg_data.pop("album", None)
-            registry[isrc] = {"status": "resolved", "data": reg_data}
+            registry[resolved_mbid] = {"status": "resolved", "data": reg_data}
 
         if issue_item:
             unresolved.append(issue_item)
-            registry[isrc] = {"status": "unresolved", "data": issue_item}
+            issue_mbid = issue_item.get("mbid") or reg_key
+            if issue_mbid:
+                registry[issue_mbid] = {"status": "unresolved", "data": issue_item}
 
     result = {
-        "release_id": release_id,  # <-- FIX: Changed from spotify_id
+        "release_id": release_id,
         "album": album_name,
         "artist": album_artist_name,
         "downloadable_tracks": downloadable,
