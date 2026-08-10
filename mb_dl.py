@@ -617,11 +617,25 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
     return result
 
 def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: list[dict]):
-    filename = f"edit_list_{release_id}.txt"
-    filepath = os.path.join(os.getcwd(), filename)
     issue_tracks_sorted = sorted(issue_tracks, key=lambda x: x["track_number"])
+    
+    base_name = f"edit_list_{release_id}"
+    ext = ".txt"
+    filepath = os.path.join(os.getcwd(), f"{base_name}{ext}")
+    
+    file_obj = None
+    counter = 1
 
-    with open(filepath, "w", encoding="utf-8") as f:
+    # Attempt to open for writing (clobbering existing content). 
+    # If the file is locked by another process/user, fall back to adding a suffix (_1, _2, etc.)
+    while file_obj is None:
+        try:
+            file_obj = open(filepath, "w", encoding="utf-8")
+        except (PermissionError, OSError):
+            filepath = os.path.join(os.getcwd(), f"{base_name}_{counter}{ext}")
+            counter += 1
+
+    with file_obj as f:
         f.write("======================================================================\n")
         f.write(f" MUSICBRAINZ EDIT LIST: {artist} - {album}\n")
         f.write(f" Release ID: {release_id}\n")
