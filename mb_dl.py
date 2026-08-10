@@ -532,12 +532,11 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
         for item in unresolved:
             isrc = item["isrc"]
 
-            # Load resolved track from Global Registry if available
             if isrc in registry and registry[isrc].get("status") == "resolved":
                 print(f"[{item['track_number']:02d}] ⚡ Loaded ISRC {isrc} from Global Registry!")
                 reg_item = dict(registry[isrc]["data"])
                 reg_item["track_number"] = item["track_number"]
-                reg_item["album"] = album_name  # Bind current album dynamically
+                reg_item["album"] = album_name
                 downloadable.append(reg_item)
                 continue
 
@@ -552,7 +551,6 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
                 dl_item["album"] = album_name
                 downloadable.append(dl_item)
 
-                # Store album-agnostic record in global registry
                 reg_data = dict(dl_item)
                 reg_data.pop("album", None)
                 registry[isrc] = {"status": "resolved", "data": reg_data}
@@ -565,18 +563,18 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
         updated_unresolved.sort(key=lambda x: x["track_number"])
 
         result = {
-            "spotify_id": spotify_id,
+            "release_id": release_id,  # <-- FIX: Changed from spotify_id
             "album": album_name,
             "artist": album_artist_name,
             "downloadable_tracks": downloadable,
             "issue_tracks": updated_unresolved,
         }
         save_isrc_registry(registry)
-        save_cached_album(spotify_id, result)
+        save_cached_album(release_id, result)
         return result
 
     # Full fresh fetch
-    print(f"\nProcessing {len(tracks)} ISRCs for '{album_name}' by '{album_artist_name}'...\n" + "=" * 70)
+    print(f"\nProcessing {len(tracks)} tracks for '{album_name}' by '{album_artist_name}'...\n" + "=" * 70)
 
     for track in tracks:
         isrc = track["isrc"]
@@ -584,12 +582,11 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
         title = track["title"]
         dur = track["duration_sec"]
 
-        # Check Global Registry
         if not refresh and isrc in registry and registry[isrc].get("status") == "resolved":
             print(f"[{num:02d}] ⚡ Found ISRC {isrc} in Global Registry ({title})")
             reg_item = dict(registry[isrc]["data"])
             reg_item["track_number"] = num
-            reg_item["album"] = album_name  # Bind current album dynamically
+            reg_item["album"] = album_name
             downloadable.append(reg_item)
             continue
 
@@ -609,32 +606,31 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
             registry[isrc] = {"status": "unresolved", "data": issue_item}
 
     result = {
-        "spotify_id": spotify_id,
+        "release_id": release_id,  # <-- FIX: Changed from spotify_id
         "album": album_name,
         "artist": album_artist_name,
         "downloadable_tracks": downloadable,
         "issue_tracks": unresolved,
     }
     save_isrc_registry(registry)
-    save_cached_album(spotify_id, result)
+    save_cached_album(release_id, result)
     return result
 
-
-def export_issues_file(album: str, artist: str, spotify_id: str, issue_tracks: list[dict]):
-    filename = f"edit_list_{spotify_id}.txt"
+def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: list[dict]):
+    filename = f"edit_list_{release_id}.txt"
     filepath = os.path.join(os.getcwd(), filename)
     issue_tracks_sorted = sorted(issue_tracks, key=lambda x: x["track_number"])
 
     with open(filepath, "w", encoding="utf-8") as f:
         f.write("======================================================================\n")
         f.write(f" MUSICBRAINZ EDIT LIST: {artist} - {album}\n")
-        f.write(f" Spotify Album ID: {spotify_id}\n")
+        f.write(f" Release ID: {release_id}\n")
         f.write(f" Total Unresolved Tracks: {len(issue_tracks_sorted)}\n")
         f.write("======================================================================\n\n")
 
         for item in issue_tracks_sorted:
             f.write(f"[{item['track_number']:02d}] {item['title']}\n")
-            f.write(f"     ISRC:      {item['isrc']}\n")
+            f.write(f"     ISRC/Key:  {item['isrc']}\n")
             f.write(f"     MB URL:    {item['mb_url']}\n")
             f.write(f"     Issue:     {item['reason']}\n")
             if item.get("yt_urls"):
@@ -782,7 +778,7 @@ def main():
         export_issues_file(
             album_results["album"],
             album_results["artist"],
-            spotify_id,
+            release_id,  # <-- FIX: Changed from spotify_id
             album_results["issue_tracks"],
         )
 
