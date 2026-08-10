@@ -224,3 +224,7 @@ edit_list_*.txt
 
 # Output directories
 music/
+
+# SQLite database
+mb_dl.db
+*.db

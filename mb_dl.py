@@ -10,6 +10,92 @@ import time
 import musicbrainzngs
 import requests
 from bs4 import BeautifulSoup
+import sqlite3
+
+DB_FILE = os.path.join(os.getcwd(), "mb_dl.db")
+DEFAULT_SPOTDL_CONFIG = os.path.expanduser("~/.config/spotdl/config.json")
+
+def init_db():
+    """Creates SQLite tables if they do not exist."""
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        # Registry table for individual ISRCs / MBIDs
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS registry (
+                key TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                data TEXT NOT NULL
+            )
+        """)
+        # Cache table for entire albums (Spotify or MB Release IDs)
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS album_cache (
+                release_id TEXT PRIMARY KEY,
+                data TEXT NOT NULL,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        conn.commit()
+
+def load_isrc_registry() -> dict:
+    init_db()
+    registry = {}
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT key, status, data FROM registry")
+        for key, status, data_json in cursor.fetchall():
+            try:
+                registry[key] = {"status": status, "data": json.loads(data_json)}
+            except json.JSONDecodeError:
+                continue
+    return registry
+
+def save_isrc_registry(registry: dict):
+    init_db()
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        for key, val in registry.items():
+            data_json = json.dumps(val.get("data", {}))
+            cursor.execute(
+                """
+                INSERT INTO registry (key, status, data)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    status = excluded.status,
+                    data = excluded.data
+                """,
+                (key, val.get("status", "unresolved"), data_json)
+            )
+        conn.commit()
+
+def get_cached_album(release_id: str) -> dict | None:
+    init_db()
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute("SELECT data FROM album_cache WHERE release_id = ?", (release_id,))
+        row = cursor.fetchone()
+        if row:
+            try:
+                return json.loads(row[0])
+            except json.JSONDecodeError:
+                return None
+    return None
+
+def save_cached_album(release_id: str, data: dict):
+    init_db()
+    with sqlite3.connect(DB_FILE) as conn:
+        cursor = conn.cursor()
+        cursor.execute(
+            """
+            INSERT INTO album_cache (release_id, data)
+            VALUES (?, ?)
+            ON CONFLICT(release_id) DO UPDATE SET
+                data = excluded.data,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (release_id, json.dumps(data))
+        )
+        conn.commit()
 
 # Initialize MusicBrainz (User-Agent required by MB policy)
 musicbrainzngs.set_useragent(
@@ -17,11 +103,6 @@ musicbrainzngs.set_useragent(
     "1.0",
     "https://github.com/yourusername/mb_sync_utils",
 )
-
-CACHE_DIR = "./.cache"
-REGISTRY_FILE = os.path.join(CACHE_DIR, "isrc_registry.json")
-DEFAULT_SPOTDL_CONFIG = os.path.expanduser("~/.config/spotdl/config.json")
-
 
 def load_env_file():
     """Simple parser for .env file if present in the current working directory."""
@@ -34,6 +115,26 @@ def load_env_file():
                     key, val = line.split("=", 1)
                     os.environ.setdefault(key.strip(), val.strip().strip('"\''))
 
+def parse_input_source(url_or_id: str) -> tuple[str, str]:
+    """
+    Parses input string to determine source type and target ID.
+    Returns: ('spotify' | 'mb_release', source_id)
+    """
+    # Check for MusicBrainz Release URL or UUID
+    mb_url_match = re.search(r"musicbrainz\.org/release/([a-f0-9\-]{36})", url_or_id, re.IGNORECASE)
+    if mb_url_match:
+        return ("mb_release", mb_url_match.group(1))
+
+    # Check for standalone UUID format (MB release ID)
+    if re.match(r"^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$", url_or_id, re.IGNORECASE):
+        return ("mb_release", url_or_id)
+
+    # Check for Spotify URL or 22-char ID
+    spotify_match = re.search(r"([a-zA-Z0-9]{22})", url_or_id)
+    if spotify_match:
+        return ("spotify", spotify_match.group(1))
+
+    raise ValueError("Invalid input. Please provide a valid Spotify Album URL/ID or MusicBrainz Release URL/MBID.")
 
 def parse_duration_to_seconds(dur_str: str) -> int:
     """Converts duration strings like '03:38', '1:03:38', or millisecond strings '234920' into total seconds."""
@@ -128,47 +229,11 @@ def build_output_path(template: str, album: str, artist: str, title: str, track_
 
     return path
 
-
 def extract_spotify_id(url_or_id: str) -> str:
     match = re.search(r"([a-zA-Z0-9]{22})", url_or_id)
     if not match:
         raise ValueError("Invalid Spotify Album URL or ID")
     return match.group(1)
-
-
-def load_isrc_registry() -> dict:
-    if os.path.exists(REGISTRY_FILE):
-        try:
-            with open(REGISTRY_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return {}
-    return {}
-
-
-def save_isrc_registry(registry: dict):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    with open(REGISTRY_FILE, "w", encoding="utf-8") as f:
-        json.dump(registry, f, indent=2)
-
-
-def get_cached_album(spotify_id: str) -> dict | None:
-    cache_file = os.path.join(CACHE_DIR, f"{spotify_id}.json")
-    if os.path.exists(cache_file):
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            return None
-    return None
-
-
-def save_cached_album(spotify_id: str, data: dict):
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    cache_file = os.path.join(CACHE_DIR, f"{spotify_id}.json")
-    with open(cache_file, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-
 
 def fetch_isrchunt_tracks(spotify_id: str) -> dict:
     target_url = f"https://isrchunt.com/spotify/importisrc?releaseId={spotify_id}"
@@ -229,6 +294,54 @@ def fetch_isrchunt_tracks(spotify_id: str) -> dict:
 
     return {"album": album_title, "artist": album_artist_name, "tracks": tracks}
 
+def fetch_musicbrainz_release_tracks(release_mbid: str) -> dict:
+    """Fetches album metadata and track details directly from a MusicBrainz Release MBID."""
+    print(f"🌐 Fetching release from MusicBrainz (MBID: {release_mbid})...")
+    time.sleep(1.0) # Rate limit requirement
+    
+    try:
+        res = musicbrainzngs.get_release_by_id(
+            release_mbid, 
+            includes=["recordings", "isrcs", "artist-credits", "media"]
+        )
+    except musicbrainzngs.ResponseError as e:
+        raise RuntimeError(f"Failed to fetch MusicBrainz release {release_mbid}: {e}")
+
+    release = res.get("release", {})
+    album_title = release.get("title", "Unknown Album")
+    album_artist = release.get("artist-credit-phrase", "Various Artists")
+
+    tracks = []
+    track_counter = 1
+
+    for medium in release.get("medium-list", []):
+        for track in medium.get("track-list", []):
+            recording = track.get("recording", {})
+            rec_id = recording.get("id")
+            title = track.get("title") or recording.get("title", "Unknown Track")
+            
+            # Extract length (MB returns length in milliseconds)
+            dur_ms = int(recording.get("length", 0)) if recording.get("length") else 0
+            dur_sec = dur_ms // 1000
+
+            # Get ISRC if present on MB recording, otherwise fallback to MBID key
+            isrc_list = recording.get("isrc-list", [])
+            primary_isrc = isrc_list[0] if isrc_list else f"MBID:{rec_id}"
+
+            tracks.append({
+                "track_number": track_counter,
+                "title": title,
+                "duration_sec": dur_sec,
+                "isrc": primary_isrc,
+                "mbid": rec_id,
+            })
+            track_counter += 1
+
+    return {
+        "album": album_title,
+        "artist": album_artist,
+        "tracks": tracks,
+    }
 
 def check_isrc_on_musicbrainz(
     isrc: str,
@@ -386,15 +499,19 @@ def check_isrc_on_musicbrainz(
         }
 
 
-def process_album(spotify_id: str, refresh: bool = False, recheck_unresolved: bool = True) -> dict:
+def process_album(release_id: str, source_type: str = "spotify", refresh: bool = False, recheck_unresolved: bool = True) -> dict:
     registry = load_isrc_registry()
-    cached_data = None if refresh else get_cached_album(spotify_id)
+    cached_data = None if refresh else get_cached_album(release_id)
 
     if cached_data and not recheck_unresolved:
         return cached_data
 
     if not cached_data or refresh:
-        album_data = fetch_isrchunt_tracks(spotify_id)
+        if source_type == "mb_release":
+            album_data = fetch_musicbrainz_release_tracks(release_id)
+        else:
+            album_data = fetch_isrchunt_tracks(release_id)
+
         tracks = album_data.get("tracks", [])
         album_name = album_data["album"]
         album_artist_name = album_data["artist"]
@@ -608,13 +725,13 @@ def main():
     load_env_file()
 
     parser = argparse.ArgumentParser(
-        description="MusicBrainz Spotify ISRC to YouTube Music Importer & Downloader",
+        description="MusicBrainz/Spotify ISRC to YouTube Music Importer & Downloader",
         formatter_class=argparse.RawTextHelpFormatter,
     )
     parser.add_argument(
         "url",
-        metavar="SPOTIFY_URL_OR_ID",
-        help="Spotify Album URL or 22-character Spotify Album ID",
+        metavar="RELEASE_URL_OR_ID",
+        help="Spotify Album URL/ID OR MusicBrainz Release URL/MBID",
     )
     parser.add_argument(
         "-d", "--download",
@@ -645,14 +762,19 @@ def main():
     args = parser.parse_args()
 
     try:
-        spotify_id = extract_spotify_id(args.url)
+        source_type, release_id = parse_input_source(args.url)
     except ValueError as e:
         print(f"❌ Error: {e}")
         sys.exit(1)
 
     ytdlp_bin = resolve_ytdlp_path(args.yt_dlp_path)
 
-    album_results = process_album(spotify_id, refresh=args.refresh, recheck_unresolved=True)
+    album_results = process_album(
+        release_id,
+        source_type=source_type,
+        refresh=args.refresh,
+        recheck_unresolved=True,
+    )
 
     _print_summary(album_results["downloadable_tracks"], album_results["issue_tracks"])
 
