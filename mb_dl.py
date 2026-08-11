@@ -12,11 +12,86 @@ import requests
 from bs4 import BeautifulSoup
 import sqlite3
 
-DB_FILE = os.path.join(os.getcwd(), "mb_dl.db")
+DEFAULT_CONFIG_DIR = os.path.expanduser("~/.config/mb_dl")
+DEFAULT_CONFIG_FILE = os.path.join(DEFAULT_CONFIG_DIR, "config.json")
+DEFAULT_DB_FILE = os.path.join(DEFAULT_CONFIG_DIR, "mb_dl.db")
+DEFAULT_EDIT_LIST_DIR = os.path.join(DEFAULT_CONFIG_DIR, "edit_lists")
 DEFAULT_SPOTDL_CONFIG = os.path.expanduser("~/.config/spotdl/config.json")
+
+DB_FILE = DEFAULT_DB_FILE
+
+
+def set_db_file(path: str):
+    global DB_FILE
+    DB_FILE = os.path.expanduser(path)
+
+
+def load_config(config_path: str = DEFAULT_CONFIG_FILE) -> dict:
+    config_path = os.path.expanduser(config_path)
+    config = {
+        "db_path": DEFAULT_DB_FILE,
+        "edit_list_dir": DEFAULT_EDIT_LIST_DIR,
+        "yt_dlp_path": None,
+        "spotdl_config_path": None,
+    }
+
+    config_dir = os.path.dirname(config_path)
+    if config_dir:
+        os.makedirs(config_dir, exist_ok=True)
+
+    if os.path.exists(config_path):
+        try:
+            with open(config_path, "r", encoding="utf-8") as f:
+                user_config = json.load(f)
+                if isinstance(user_config, dict):
+                    config.update(user_config)
+        except Exception as e:
+            print(f"⚠️ Could not read config file at {config_path}: {e}")
+    else:
+        # Create default config file if using standard path
+        if config_path == DEFAULT_CONFIG_FILE:
+            try:
+                default_content = {
+                    "db_path": DEFAULT_DB_FILE,
+                    "edit_list_dir": DEFAULT_EDIT_LIST_DIR,
+                    "yt_dlp_path": "",
+                    "spotdl_config_path": "",
+                }
+                with open(config_path, "w", encoding="utf-8") as f:
+                    json.dump(default_content, f, indent=4)
+                print(f"⚙️ Created default config file at: {config_path}")
+            except Exception as e:
+                print(f"⚠️ Could not create default config file at {config_path}: {e}")
+
+    # Migrate legacy ./mb_dl.db if new DB location does not exist yet
+    target_db = os.path.expanduser(config.get("db_path") or DEFAULT_DB_FILE)
+    cwd_db = os.path.join(os.getcwd(), "mb_dl.db")
+    if not os.path.exists(target_db) and os.path.exists(cwd_db):
+        try:
+            os.makedirs(os.path.dirname(target_db), exist_ok=True)
+            shutil.copy2(cwd_db, target_db)
+            print(f"📦 Migrated existing database from {cwd_db} to {target_db}")
+        except Exception as e:
+            print(f"⚠️ Could not migrate legacy database: {e}")
+
+    # Expand any ~ in paths
+    if config.get("db_path"):
+        config["db_path"] = os.path.expanduser(config["db_path"])
+    if config.get("edit_list_dir"):
+        config["edit_list_dir"] = os.path.expanduser(config["edit_list_dir"])
+    if config.get("yt_dlp_path"):
+        config["yt_dlp_path"] = os.path.expanduser(config["yt_dlp_path"])
+    if config.get("spotdl_config_path"):
+        config["spotdl_config_path"] = os.path.expanduser(config["spotdl_config_path"])
+
+    return config
+
 
 def init_db():
     """Creates SQLite tables if they do not exist."""
+    db_dir = os.path.dirname(DB_FILE)
+    if db_dir:
+        os.makedirs(db_dir, exist_ok=True)
     with sqlite3.connect(DB_FILE) as conn:
         cursor = conn.cursor()
         # Registry table for individual ISRCs / MBIDs
@@ -158,9 +233,12 @@ def parse_duration_to_seconds(dur_str: str) -> int:
     return 0
 
 
-def resolve_ytdlp_path(custom_path: str = None) -> str:
+def resolve_ytdlp_path(custom_path: str = None, config_path: str = None) -> str:
     if custom_path and os.path.exists(custom_path):
         return custom_path
+
+    if config_path and os.path.exists(config_path):
+        return config_path
 
     env_path = os.getenv("YTDLP_PATH")
     if env_path and os.path.exists(env_path):
@@ -606,12 +684,17 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
     save_cached_album(release_id, result)
     return result
 
-def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: list[dict]):
+def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: list[dict], output_dir: str = None):
+    if not output_dir:
+        output_dir = DEFAULT_EDIT_LIST_DIR
+    output_dir = os.path.expanduser(output_dir)
+    os.makedirs(output_dir, exist_ok=True)
+
     issue_tracks_sorted = sorted(issue_tracks, key=lambda x: x["track_number"])
     
     base_name = f"edit_list_{release_id}"
     ext = ".txt"
-    filepath = os.path.join(os.getcwd(), f"{base_name}{ext}")
+    filepath = os.path.join(output_dir, f"{base_name}{ext}")
     
     file_obj = None
     counter = 1
@@ -622,7 +705,7 @@ def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: l
         try:
             file_obj = open(filepath, "w", encoding="utf-8")
         except (PermissionError, OSError):
-            filepath = os.path.join(os.getcwd(), f"{base_name}_{counter}{ext}")
+            filepath = os.path.join(output_dir, f"{base_name}_{counter}{ext}")
             counter += 1
 
     with file_obj as f:
@@ -734,6 +817,22 @@ def main():
         help="Spotify Album URL/ID OR MusicBrainz Release URL/MBID",
     )
     parser.add_argument(
+        "-c", "--config",
+        metavar="PATH",
+        default=DEFAULT_CONFIG_FILE,
+        help=f"Path to configuration JSON file (default: {DEFAULT_CONFIG_FILE})",
+    )
+    parser.add_argument(
+        "--db-path",
+        metavar="PATH",
+        help="Path to SQLite database file (overrides config file and default)",
+    )
+    parser.add_argument(
+        "--edit-list-dir",
+        metavar="PATH",
+        help="Directory to save edit list files (overrides config file and default)",
+    )
+    parser.add_argument(
         "-d", "--download",
         action="store_true",
         help="Trigger yt-dlp to download all matched YouTube Music tracks",
@@ -758,10 +857,20 @@ def main():
     parser.add_argument(
         "--yt-dlp-path",
         metavar="PATH",
-        help="Explicit path to the yt-dlp binary (overrides PATH and .env)",
+        help="Explicit path to the yt-dlp binary (overrides PATH, config file, and .env)",
     )
 
     args = parser.parse_args()
+
+    # Load configuration
+    cfg = load_config(args.config)
+
+    # CLI arguments override config file values
+    db_path = args.db_path or cfg.get("db_path") or DEFAULT_DB_FILE
+    set_db_file(db_path)
+
+    edit_list_dir = args.edit_list_dir or cfg.get("edit_list_dir") or DEFAULT_EDIT_LIST_DIR
+    yt_dlp_cfg = cfg.get("yt_dlp_path") if cfg.get("yt_dlp_path") else None
 
     try:
         source_type, release_id = parse_input_source(args.url)
@@ -769,7 +878,7 @@ def main():
         print(f"❌ Error: {e}")
         sys.exit(1)
 
-    ytdlp_bin = resolve_ytdlp_path(args.yt_dlp_path)
+    ytdlp_bin = resolve_ytdlp_path(args.yt_dlp_path, config_path=yt_dlp_cfg)
 
     album_results = process_album(
         release_id,
@@ -784,8 +893,9 @@ def main():
         export_issues_file(
             album_results["album"],
             album_results["artist"],
-            release_id,  # <-- FIX: Changed from spotify_id
+            release_id,
             album_results["issue_tracks"],
+            output_dir=edit_list_dir,
         )
 
     if args.download and album_results["downloadable_tracks"]:
