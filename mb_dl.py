@@ -9,6 +9,7 @@ import sys
 import time
 import musicbrainzngs
 import requests
+from pathlib import Path
 from bs4 import BeautifulSoup
 import sqlite3
 
