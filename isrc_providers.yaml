@@ -15,11 +15,11 @@ providers:
     parser: "isrchunt"
 
   spotisrc:
-    priority: 2
+    priority: 0
     url_template: "https://spotisrc.example.com/album/{release_id}"
     parser: "spotisrc"
 
   anotherlookup:
-    priority: 1
+    priority: 0
     url_template: "https://anotherlookup.net/spotify?id={release_id}"
     parser: "anotherlookup"
