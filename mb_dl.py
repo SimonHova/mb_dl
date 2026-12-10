@@ -313,22 +313,64 @@ def extract_spotify_id(url_or_id: str) -> str:
         raise ValueError("Invalid Spotify Album URL or ID")
     return match.group(1)
 
-def fetch_isrchunt_tracks(spotify_id: str) -> dict:
-    target_url = f"https://isrchunt.com/spotify/importisrc?releaseId={spotify_id}"
+def _parse_simple_providers_yaml(raw_text: str) -> dict:
+    """Lightweight fallback YAML parser for isrc_providers.yaml when PyYAML is not installed."""
+    providers = {}
+    current_name = None
+    in_providers = False
 
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/124.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.5",
-    }
+    for raw_line in raw_text.splitlines():
+        line = raw_line.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        stripped = line.strip()
 
-    res = requests.get(target_url, headers=headers)
-    res.raise_for_status()
+        if indent == 0:
+            in_providers = stripped == "providers:"
+            current_name = None
+            continue
+        if not in_providers:
+            continue
 
+        if indent == 2 and stripped.endswith(":"):
+            current_name = stripped[:-1].strip()
+            providers[current_name] = {}
+        elif indent >= 4 and current_name and ":" in stripped:
+            key, val = stripped.split(":", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key == "priority":
+                val = int(val)
+            providers[current_name][key] = val
+
+    return {"providers": providers}
+
+
+def load_isrc_providers(config_path: str = "isrc_providers.yaml") -> list[tuple[str, dict]]:
+    """Loads enabled ISRC providers from YAML, sorted by priority descending (0 = disabled)."""
+    path = Path(__file__).resolve().parent / config_path
+    if not path.exists():
+        raise FileNotFoundError(f"ISRC provider config not found: {path}")
+
+    raw_text = path.read_text(encoding="utf-8")
+    try:
+        import yaml
+        data = yaml.safe_load(raw_text) or {}
+    except ImportError:
+        data = _parse_simple_providers_yaml(raw_text)
+
+    providers = data.get("providers", {})
+    enabled = [
+        (name, cfg)
+        for name, cfg in providers.items()
+        if int(cfg.get("priority", 0)) > 0
+    ]
+    enabled.sort(key=lambda item: int(item[1].get("priority", 0)), reverse=True)
+    return enabled
+
+
+def _parse_isrchunt_html(res: requests.Response) -> dict:
     soup = BeautifulSoup(res.text, "html.parser")
 
     # Resilient Album Title Extraction
@@ -353,7 +395,7 @@ def fetch_isrchunt_tracks(spotify_id: str) -> dict:
             track_num = cols[0].text.strip()
             spotify_title = html.unescape(cols[1].text.strip())
             dur_raw = cols[2].text.strip()
-            
+
             # Find ISRC using regex pattern anywhere in column or text
             isrc_match = re.search(r"[A-Z]{2}[A-Z0-9]{3}\d{7}", row.text)
             spotify_isrc = isrc_match.group(0) if isrc_match else cols[3].text.strip()
@@ -371,6 +413,55 @@ def fetch_isrchunt_tracks(spotify_id: str) -> dict:
                 )
 
     return {"album": album_title, "artist": album_artist_name, "tracks": tracks}
+
+
+def _parse_placeholder_provider(res: requests.Response) -> dict:
+    """Placeholder parser for alternative ISRC providers; falls back to HTML table/ISRC extraction."""
+    return _parse_isrchunt_html(res)
+
+
+PROVIDER_PARSERS = {
+    "isrchunt": _parse_isrchunt_html,
+    "spotisrc": _parse_placeholder_provider,
+    "anotherlookup": _parse_placeholder_provider,
+}
+
+
+def fetch_spotify_isrc_tracks(spotify_id: str) -> dict:
+    """Fetches Spotify album track ISRCs using enabled providers in priority order."""
+    providers = load_isrc_providers()
+    if not providers:
+        raise RuntimeError("No enabled ISRC providers found in isrc_providers.yaml (all priorities <= 0).")
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0.0.0 Safari/537.36"
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.5",
+    }
+
+    errors = []
+    for name, cfg in providers:
+        url_template = cfg.get("url_template", "")
+        parser_key = cfg.get("parser", name)
+        parser_fn = PROVIDER_PARSERS.get(parser_key)
+        if not url_template or not parser_fn:
+            errors.append(f"{name}: missing url_template or unknown parser '{parser_key}'")
+            continue
+
+        target_url = url_template.format(release_id=spotify_id)
+        try:
+            print(f"🌐 Trying ISRC provider '{name}' (priority {cfg.get('priority')})...")
+            res = requests.get(target_url, headers=headers, timeout=15)
+            res.raise_for_status()
+            return parser_fn(res)
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+
+    raise RuntimeError("All enabled ISRC providers failed:\n  - " + "\n  - ".join(errors))
 
 def fetch_musicbrainz_release_tracks(release_mbid: str) -> dict:
     """Fetches album metadata and track details directly from a MusicBrainz Release MBID."""
@@ -612,7 +703,7 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
         return cached_data
 
     if not cached_data or refresh:
-        album_data = fetch_musicbrainz_release_tracks(release_id) if source_type == "mb_release" else fetch_isrchunt_tracks(release_id)
+        album_data = fetch_musicbrainz_release_tracks(release_id) if source_type == "mb_release" else fetch_spotify_isrc_tracks(release_id)
         tracks = album_data.get("tracks", [])
         album_name = album_data["album"]
         album_artist_name = album_data["artist"]

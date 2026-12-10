@@ -1,0 +1,20 @@
+# ISRC Provider Configuration
+# Priority:
+#   0 = disabled / ignored
+#   >0 = enabled (higher number = tried first, e.g. 3 -> 2 -> 1)
+
+providers:
+  isrchunt:
+    priority: 0
+    url_template: "https://isrchunt.com/spotify/importisrc?releaseId={release_id}"
+    parser: "isrchunt"
+
+  spotisrc:
+    priority: 2
+    url_template: "https://spotisrc.example.com/album/{release_id}"
+    parser: "spotisrc"
+
+  anotherlookup:
+    priority: 1
+    url_template: "https://anotherlookup.net/spotify?id={release_id}"
+    parser: "anotherlookup"
