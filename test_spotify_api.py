@@ -34,6 +34,8 @@ if not album_title:
     print(f"Error: Could not resolve album title from oEmbed: {oembed_data}")
     sys.exit(1)
 
+album_title = re.sub(r"^Listen to\s+", "", album_title, flags=re.IGNORECASE).strip()
+
 print(f"Resolved Spotify ID ({ALBUM_ID}) -> {artist_name or 'Unknown Artist'} - {album_title}")
 
 # 2. Search Deezer's unauthenticated API
@@ -57,5 +59,8 @@ print(f"Deezer Album ID: {deezer_album_id}\n")
 print(f"{'#':<3} | {'ISRC':<14} | {'Duration':<8} | Title")
 print("-" * 65)
 for t in deezer_album.get("tracks", {}).get("data", []):
-    mins, secs = divmod(int(t.get("duration") or 0), 60)
-    print(f"{t.get('track_position', '?'):<3} | {t.get('isrc', 'N/A'):<14} | {mins}:{secs:02d}     | {t.get('title', '')}")
+    track_detail = requests.get(f"https://api.deezer.com/track/{t['id']}", timeout=15).json()
+    mins, secs = divmod(int(track_detail.get("duration") or t.get("duration") or 0), 60)
+    pos = track_detail.get("track_position", "?")
+    isrc = track_detail.get("isrc", "N/A")
+    print(f"{pos:<3} | {isrc:<14} | {mins}:{secs:02d}     | {track_detail.get('title', t.get('title', ''))}")
