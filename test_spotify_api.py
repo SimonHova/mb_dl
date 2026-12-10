@@ -5,28 +5,36 @@ import requests
 
 ALBUM_ID = (sys.argv[1] if len(sys.argv) > 1 else "3m3FAl1OVyOAuH5zyTFZjW").split("/")[-1].split("?")[0]
 
-# 1. Resolve album title and artist from Spotify's public embed page (no auth required)
-embed_url = f"https://open.spotify.com/embed/album/{ALBUM_ID}"
-embed_res = requests.get(embed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
-if not embed_res.ok:
-    print(f"Spotify embed fetch failed ({embed_res.status_code}): {embed_res.text[:200]}")
+# 1. Resolve album title and artist from Spotify's public oEmbed endpoint (no auth required)
+oembed_url = f"https://open.spotify.com/oembed?url=https://open.spotify.com/album/{ALBUM_ID}"
+oembed_res = requests.get(oembed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+if not oembed_res.ok:
+    print(f"Spotify oEmbed fetch failed ({oembed_res.status_code}): {oembed_res.text[:200]}")
     sys.exit(1)
 
-match = re.search(r"<title>(.*?)</title>", embed_res.text)
-if not match:
-    print("Error: Could not parse <title> from Spotify embed page.")
+oembed_data = oembed_res.json()
+album_title = (oembed_data.get("title") or "").strip()
+artist_name = (oembed_data.get("author_name") or "").strip()
+
+# Fallback to main album page <title> if author_name is missing
+if not artist_name:
+    page_res = requests.get(f"https://open.spotify.com/album/{ALBUM_ID}", headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+    if page_res.ok:
+        m = re.search(r"<title[^>]*>(.*?)</title>", page_res.text, re.DOTALL)
+        if m:
+            raw_title = html.unescape(m.group(1)).replace(" | Spotify", "")
+            for sep in (" - Album by ", " - Single by ", " - EP by "):
+                if sep in raw_title:
+                    album_title, artist_name = raw_title.split(sep, 1)
+                    album_title = album_title.strip()
+                    artist_name = artist_name.strip()
+                    break
+
+if not album_title:
+    print(f"Error: Could not resolve album title from oEmbed: {oembed_data}")
     sys.exit(1)
 
-raw_title = html.unescape(match.group(1)).replace(" | Spotify", "")
-album_title, artist_name = raw_title, ""
-for sep in (" - Album by ", " - Single by ", " - EP by "):
-    if sep in raw_title:
-        album_title, artist_name = raw_title.split(sep, 1)
-        break
-
-album_title = album_title.strip()
-artist_name = artist_name.strip()
-print(f"Resolved Spotify ID ({ALBUM_ID}) -> {artist_name} - {album_title}")
+print(f"Resolved Spotify ID ({ALBUM_ID}) -> {artist_name or 'Unknown Artist'} - {album_title}")
 
 # 2. Search Deezer's unauthenticated API
 query = f'artist:"{artist_name}" album:"{album_title}"' if artist_name else f'album:"{album_title}"'
