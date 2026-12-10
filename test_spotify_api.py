@@ -1,56 +1,53 @@
-import os
+import html
+import re
 import sys
 import requests
 
-ALBUM_ID = sys.argv[1] if len(sys.argv) > 1 else "3m3FAl1OVyOAuH5zyTFZjW"
+ALBUM_ID = (sys.argv[1] if len(sys.argv) > 1 else "3m3FAl1OVyOAuH5zyTFZjW").split("/")[-1].split("?")[0]
 
-client_id = os.environ.get("SPOTIFY_CLIENT_ID") or input("Spotify Client ID: ").strip()
-client_secret = os.environ.get("SPOTIFY_CLIENT_SECRET") or input("Spotify Client Secret: ").strip()
-
-if not client_id or not client_secret:
-    print("Error: Client ID and Client Secret are required.")
+# 1. Resolve album title and artist from Spotify's public embed page (no auth required)
+embed_url = f"https://open.spotify.com/embed/album/{ALBUM_ID}"
+embed_res = requests.get(embed_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+if not embed_res.ok:
+    print(f"Spotify embed fetch failed ({embed_res.status_code}): {embed_res.text[:200]}")
     sys.exit(1)
 
-# 1. Get token (Client Credentials Flow - no user login required)
-auth_res = requests.post(
-    "https://accounts.spotify.com/api/token",
-    data={"grant_type": "client_credentials"},
-    auth=(client_id, client_secret),
-    timeout=15,
-)
-if not auth_res.ok:
-    print(f"Auth failed ({auth_res.status_code}): {auth_res.text}")
+match = re.search(r"<title>(.*?)</title>", embed_res.text)
+if not match:
+    print("Error: Could not parse <title> from Spotify embed page.")
     sys.exit(1)
 
-token = auth_res.json().get("access_token")
-headers = {"Authorization": f"Bearer {token}"}
+raw_title = html.unescape(match.group(1)).replace(" | Spotify", "")
+album_title, artist_name = raw_title, ""
+for sep in (" - Album by ", " - Single by ", " - EP by "):
+    if sep in raw_title:
+        album_title, artist_name = raw_title.split(sep, 1)
+        break
 
-# 2. Fetch album
-album_res = requests.get(
-    f"https://api.spotify.com/v1/albums/{ALBUM_ID}",
-    headers=headers,
-    timeout=15,
-)
-if not album_res.ok:
-    print(f"Album fetch failed ({album_res.status_code}): {album_res.text}")
-    sys.exit(1)
+album_title = album_title.strip()
+artist_name = artist_name.strip()
+print(f"Resolved Spotify ID ({ALBUM_ID}) -> {artist_name} - {album_title}")
 
-album = album_res.json()
-print(f"Album: {album.get('name')} | Artist: {', '.join(a['name'] for a in album.get('artists', []))}")
-track_ids = [t["id"] for t in album.get("tracks", {}).get("items", []) if t.get("id")]
-
-# 3. Batch-fetch full track objects (up to 50 per request) to get external_ids.isrc
-for i in range(0, len(track_ids), 50):
-    batch = ",".join(track_ids[i : i + 50])
-    tracks_res = requests.get(
-        f"https://api.spotify.com/v1/tracks?ids={batch}",
-        headers=headers,
+# 2. Search Deezer's unauthenticated API
+query = f'artist:"{artist_name}" album:"{album_title}"' if artist_name else f'album:"{album_title}"'
+search = requests.get("https://api.deezer.com/search/album", params={"q": query}, timeout=15).json()
+if not search.get("data"):
+    search = requests.get(
+        "https://api.deezer.com/search/album",
+        params={"q": f"{artist_name} {album_title}".strip()},
         timeout=15,
-    )
-    if not tracks_res.ok:
-        print(f"Tracks fetch failed ({tracks_res.status_code}): {tracks_res.text}")
-        sys.exit(1)
+    ).json()
 
-    for t in tracks_res.json().get("tracks", []):
-        isrc = t.get("external_ids", {}).get("isrc")
-        print(f"{t.get('track_number'):>2}. {t.get('name')} | {t.get('duration_ms')} ms | ISRC: {isrc}")
+if not search.get("data"):
+    print(f"No matching album found on Deezer for '{artist_name} - {album_title}'")
+    sys.exit(1)
+
+deezer_album_id = search["data"][0]["id"]
+deezer_album = requests.get(f"https://api.deezer.com/album/{deezer_album_id}", timeout=15).json()
+
+print(f"Deezer Album ID: {deezer_album_id}\n")
+print(f"{'#':<3} | {'ISRC':<14} | {'Duration':<8} | Title")
+print("-" * 65)
+for t in deezer_album.get("tracks", {}).get("data", []):
+    mins, secs = divmod(int(t.get("duration") or 0), 60)
+    print(f"{t.get('track_position', '?'):<3} | {t.get('isrc', 'N/A'):<14} | {mins}:{secs:02d}     | {t.get('title', '')}")

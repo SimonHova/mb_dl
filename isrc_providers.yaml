@@ -4,6 +4,11 @@
 #   >0 = enabled (higher number = tried first, e.g. 3 -> 2 -> 1)
 
 providers:
+  deezer_bridge:
+    priority: 3
+    url_template: "https://open.spotify.com/embed/album/{release_id}"
+    parser: "deezer_bridge"
+
   isrchunt:
     priority: 0
     url_template: "https://isrchunt.com/spotify/importisrc?releaseId={release_id}"

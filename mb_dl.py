@@ -415,12 +415,63 @@ def _parse_isrchunt_html(res: requests.Response) -> dict:
     return {"album": album_title, "artist": album_artist_name, "tracks": tracks}
 
 
+def _parse_deezer_bridge(res: requests.Response) -> dict:
+    """Resolves album/artist from Spotify's public embed page and fetches ISRCs from Deezer's public API."""
+    match = re.search(r"<title>(.*?)</title>", res.text)
+    if not match:
+        raise ValueError("Could not parse album metadata from Spotify embed page.")
+
+    raw_title = html.unescape(match.group(1)).replace(" | Spotify", "")
+    album_title, album_artist_name = raw_title, ""
+    for sep in (" - Album by ", " - Single by ", " - EP by "):
+        if sep in raw_title:
+            album_title, album_artist_name = raw_title.split(sep, 1)
+            break
+
+    album_title = album_title.strip()
+    album_artist_name = album_artist_name.strip()
+
+    query = f'artist:"{album_artist_name}" album:"{album_title}"' if album_artist_name else f'album:"{album_title}"'
+    search = requests.get("https://api.deezer.com/search/album", params={"q": query}, timeout=15).json()
+    if not search.get("data"):
+        search = requests.get(
+            "https://api.deezer.com/search/album",
+            params={"q": f"{album_artist_name} {album_title}".strip()},
+            timeout=15,
+        ).json()
+    if not search.get("data"):
+        raise LookupError(f"No matching album found on Deezer for '{album_artist_name} - {album_title}'")
+
+    deezer_album_id = search["data"][0]["id"]
+    deezer_album = requests.get(f"https://api.deezer.com/album/{deezer_album_id}", timeout=15).json()
+
+    tracks = []
+    for t in deezer_album.get("tracks", {}).get("data", []):
+        isrc = (t.get("isrc") or "").strip()
+        if isrc and len(isrc) == 12:
+            tracks.append(
+                {
+                    "track_number": t.get("track_position") or len(tracks) + 1,
+                    "title": t.get("title", ""),
+                    "duration_sec": int(t.get("duration") or 0),
+                    "isrc": isrc,
+                }
+            )
+
+    return {
+        "album": deezer_album.get("title") or album_title,
+        "artist": (deezer_album.get("artist") or {}).get("name") or album_artist_name or "Various Artists",
+        "tracks": tracks,
+    }
+
+
 def _parse_placeholder_provider(res: requests.Response) -> dict:
     """Placeholder parser for alternative ISRC providers; falls back to HTML table/ISRC extraction."""
     return _parse_isrchunt_html(res)
 
 
 PROVIDER_PARSERS = {
+    "deezer_bridge": _parse_deezer_bridge,
     "isrchunt": _parse_isrchunt_html,
     "spotisrc": _parse_placeholder_provider,
     "anotherlookup": _parse_placeholder_provider,
