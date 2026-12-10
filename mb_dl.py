@@ -416,20 +416,29 @@ def _parse_isrchunt_html(res: requests.Response) -> dict:
 
 
 def _parse_deezer_bridge(res: requests.Response) -> dict:
-    """Resolves album/artist from Spotify's public embed page and fetches ISRCs from Deezer's public API."""
-    match = re.search(r"<title>(.*?)</title>", res.text)
-    if not match:
-        raise ValueError("Could not parse album metadata from Spotify embed page.")
+    """Resolves album/artist from Spotify's public oEmbed/page and fetches ISRCs from Deezer's public API."""
+    oembed_data = res.json()
+    album_title = (oembed_data.get("title") or "").strip()
+    album_artist_name = (oembed_data.get("author_name") or "").strip()
 
-    raw_title = html.unescape(match.group(1)).replace(" | Spotify", "")
-    album_title, album_artist_name = raw_title, ""
-    for sep in (" - Album by ", " - Single by ", " - EP by "):
-        if sep in raw_title:
-            album_title, album_artist_name = raw_title.split(sep, 1)
-            break
+    if not album_artist_name and "url=" in res.url:
+        album_url = res.url.split("url=", 1)[1].split("&", 1)[0]
+        page_res = requests.get(album_url, headers={"User-Agent": "Mozilla/5.0"}, timeout=15)
+        if page_res.ok:
+            m = re.search(r"<title[^>]*>(.*?)</title>", page_res.text, re.DOTALL)
+            if m:
+                raw_title = html.unescape(m.group(1)).replace(" | Spotify", "")
+                for sep in (" - Album by ", " - Single by ", " - EP by "):
+                    if sep in raw_title:
+                        album_title, album_artist_name = raw_title.split(sep, 1)
+                        album_title = album_title.strip()
+                        album_artist_name = album_artist_name.strip()
+                        break
 
-    album_title = album_title.strip()
-    album_artist_name = album_artist_name.strip()
+    if not album_title:
+        raise ValueError(f"Could not resolve album title from Spotify oEmbed: {oembed_data}")
+
+    album_title = re.sub(r"^Listen to\s+", "", album_title, flags=re.IGNORECASE).strip()
 
     query = f'artist:"{album_artist_name}" album:"{album_title}"' if album_artist_name else f'album:"{album_title}"'
     search = requests.get("https://api.deezer.com/search/album", params={"q": query}, timeout=15).json()
@@ -447,13 +456,14 @@ def _parse_deezer_bridge(res: requests.Response) -> dict:
 
     tracks = []
     for t in deezer_album.get("tracks", {}).get("data", []):
-        isrc = (t.get("isrc") or "").strip()
+        track_detail = requests.get(f"https://api.deezer.com/track/{t['id']}", timeout=15).json()
+        isrc = (track_detail.get("isrc") or "").strip()
         if isrc and len(isrc) == 12:
             tracks.append(
                 {
-                    "track_number": t.get("track_position") or len(tracks) + 1,
-                    "title": t.get("title", ""),
-                    "duration_sec": int(t.get("duration") or 0),
+                    "track_number": track_detail.get("track_position") or len(tracks) + 1,
+                    "title": track_detail.get("title") or t.get("title", ""),
+                    "duration_sec": int(track_detail.get("duration") or t.get("duration") or 0),
                     "isrc": isrc,
                 }
             )

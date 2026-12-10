@@ -6,7 +6,7 @@
 providers:
   deezer_bridge:
     priority: 3
-    url_template: "https://open.spotify.com/embed/album/{release_id}"
+    url_template: "https://open.spotify.com/oembed?url=https://open.spotify.com/album/{release_id}"
     parser: "deezer_bridge"
 
   isrchunt:
