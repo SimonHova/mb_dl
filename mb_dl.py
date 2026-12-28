@@ -14,6 +14,21 @@ import sqlite3
 
 DB_FILE = os.path.join(os.getcwd(), "mb_dl.db")
 DEFAULT_SPOTDL_CONFIG = os.path.expanduser("~/.config/spotdl/config.json")
+DEFAULT_CONFIG_FILE = os.path.join(os.getcwd(), "mb_dl_config.json")
+DEFAULT_EDIT_LISTS_DIR = os.path.expanduser("~/.config/mb_dl/edit_lists")
+
+
+def load_config(config_path: str = DEFAULT_CONFIG_FILE) -> dict:
+    """Loads default settings from a local JSON config file if it exists."""
+    if not os.path.exists(config_path):
+        return {}
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"⚠️ Could not read config at {config_path}: {e}")
+        return {}
 
 def init_db():
     """Creates SQLite tables if they do not exist."""
@@ -606,12 +621,21 @@ def process_album(release_id: str, source_type: str = "spotify", refresh: bool =
     save_cached_album(release_id, result)
     return result
 
-def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: list[dict]):
+def export_issues_file(
+    album: str,
+    artist: str,
+    release_id: str,
+    issue_tracks: list[dict],
+    output_dir: str = DEFAULT_EDIT_LISTS_DIR,
+):
     issue_tracks_sorted = sorted(issue_tracks, key=lambda x: x["track_number"])
-    
+
+    target_dir = os.path.expanduser(output_dir)
+    os.makedirs(target_dir, exist_ok=True)
+
     base_name = f"edit_list_{release_id}"
     ext = ".txt"
-    filepath = os.path.join(os.getcwd(), f"{base_name}{ext}")
+    filepath = os.path.join(target_dir, f"{base_name}{ext}")
     
     file_obj = None
     counter = 1
@@ -622,7 +646,7 @@ def export_issues_file(album: str, artist: str, release_id: str, issue_tracks: l
         try:
             file_obj = open(filepath, "w", encoding="utf-8")
         except (PermissionError, OSError):
-            filepath = os.path.join(os.getcwd(), f"{base_name}_{counter}{ext}")
+            filepath = os.path.join(target_dir, f"{base_name}_{counter}{ext}")
             counter += 1
 
     with file_obj as f:
@@ -723,6 +747,7 @@ def _print_summary(list_1, list_2):
 
 def main():
     load_env_file()
+    config = load_config()
 
     parser = argparse.ArgumentParser(
         description="MusicBrainz/Spotify ISRC to YouTube Music Importer & Downloader",
@@ -760,6 +785,15 @@ def main():
         metavar="PATH",
         help="Explicit path to the yt-dlp binary (overrides PATH and .env)",
     )
+    parser.add_argument(
+        "--edit-lists-dir",
+        metavar="DIR",
+        default=DEFAULT_EDIT_LISTS_DIR,
+        help=f"Directory to save MusicBrainz edit list files (default: {DEFAULT_EDIT_LISTS_DIR})",
+    )
+
+    if config:
+        parser.set_defaults(**config)
 
     args = parser.parse_args()
 
@@ -786,6 +820,7 @@ def main():
             album_results["artist"],
             release_id,  # <-- FIX: Changed from spotify_id
             album_results["issue_tracks"],
+            output_dir=args.edit_lists_dir,
         )
 
     if args.download and album_results["downloadable_tracks"]:
