@@ -221,6 +221,7 @@ __marimo__/
 .cache/
 edit_list_*.txt
 *.mp3
+config.json
 
 # Output directories
 music/
